@@ -25,9 +25,10 @@ _RESULTS = []
 def setup_framework() -> None:
     """把 KiraAI 框架源码加入 sys.path（只做路径处理，不导入框架模块）。"""
     candidates = []
-    env = os.environ.get("KIRA_FRAMEWORK_DIR", "").strip()
-    if env:
-        candidates.append(Path(env))
+    for key in ("KIRA_FRAMEWORK_DIR", "KIRA_FW", "KIRA_CORE", "KIRAAI_ROOT"):
+        env = os.environ.get(key, "").strip()
+        if env:
+            candidates.append(Path(env))
     candidates.append(REPO_ROOT.parent / "KiraAI")  # 与框架仓库并列
     try:
         candidates.append(REPO_ROOT.parents[2])  # data/plugins/<plugin> 安装形态
@@ -214,39 +215,64 @@ class FakeConfig:
 # ---------------------------------------------------------------- QQ 出站 --
 _QA = None
 
+def _build_qq_converter():
+    """Return an object exposing ``_process_outgoing_message`` on 2.x and 3.x."""
+    import types
+    from core.logging_manager import get_logger
+
+    logger = get_logger("qq-test", "blue")
+    try:  # 3.x: conversion lives on QQIMCapability
+        from core.adapter.src.qq.im import QQIMCapability
+
+        adapter = types.SimpleNamespace(
+            _legacy_message_types=None, logger=logger, emoji_dict={}
+        )
+        return QQIMCapability(adapter)
+    except Exception:
+        from core.adapter.src.qq.qq import QQAdapter
+
+        qa = QQAdapter.__new__(QQAdapter)
+        qa.emoji_dict = {}
+        qa.logger = logger
+        return qa
 
 async def qq_payload(chain):
-    """用真实 QQAdapter 把消息链转换为出站载荷（base64:// 等），与线上发送一致。"""
+    """用真实 QQ 适配器/能力对象把消息链转换为出站载荷，与线上发送一致。"""
     global _QA
     if _QA is None:
-        from core.adapter.src.qq.qq import QQAdapter
-        from core.logging_manager import get_logger
-
-        _QA = QQAdapter.__new__(QQAdapter)
-        _QA.emoji_dict = {}
-        _QA.logger = get_logger("qq-test", "blue")
+        _QA = _build_qq_converter()
     from core.adapter.src.qq.napcat_client.utils import QQMessageChain
 
     segments = await _QA._process_outgoing_message(chain)
     return QQMessageChain(segments).to_list()
 
-
 # ------------------------------------------------------------ 发送管线脚手架 --
 class PipelineHarness:
-    """真实 MessageProcessor + PluginManager 注册链，复刻框架实际运行方式。"""
+    """真实插件组件注册 + 3.x 消息解析/发送链，复刻框架实际运行方式。"""
 
     def __init__(self, plugin, plugin_id: str = PLUGIN_ID):
-        from core.plugin.plugin_handlers import event_handler_reg, EventType
-        from core.plugin.plugin_registry import PluginManager
+        try:  # 3.x
+            from core.plugin.handlers import event_handler_reg, EventType
+        except ImportError:  # 2.x
+            from core.plugin.plugin_handlers import event_handler_reg, EventType
+        try:  # 3.x
+            from core.plugin.manager import PluginManager
+        except ImportError:  # 2.x
+            from core.plugin.plugin_registry import PluginManager
         from core.chat import Session
         from core.adapter.adapter_info import AdapterInfo
-        from core.message_manager import MessageProcessor
         from core.chat.message_utils import KiraIMSentResult
 
         self.event_handler_reg = event_handler_reg
         self.EventType = EventType
 
         pm = PluginManager.__new__(PluginManager)
+        try:
+            from core.plugin.component_bindings import PluginComponentBindings
+
+            pm.component_bindings = PluginComponentBindings(pm)
+        except ImportError:
+            pass
         pm.plugin_instances = {plugin_id: plugin}
         pm._register_plugin_hooks_for(plugin_id)
         pm._register_plugin_tags_for(plugin_id)
@@ -255,16 +281,7 @@ class PipelineHarness:
         self.session = Session(adapter_name="qq", session_type="gm", session_id="10001")
 
         self.sent = []
-        mp = MessageProcessor.__new__(MessageProcessor)
-        mp.min_message_delay = 0.0
-        mp.max_message_delay = 0.0
-
-        async def recorder(sid, chain):
-            self.sent.append(chain)
-            return KiraIMSentResult(message_id=f"mid{len(self.sent)}")
-
-        mp.send_message_chain = recorder
-        self.mp = mp
+        self.pm = pm
 
     def make_event(self):
         from core.chat.message_utils import KiraMessageBatchEvent
@@ -284,8 +301,9 @@ class PipelineHarness:
         return ts
 
     async def send(self, xml: str, dispatch_llm_response: bool = False):
-        """走一遍真实 send_xml_messages；返回 (sent_chains, results, flattened_text)。"""
+        """走一遍真实解析 + AFTER_XML_PARSE 钩子 + 发送记录；返回 (sent, results, flat)。"""
         from core.provider import LLMResponse
+        from core.chat.message_utils import MessageChain
 
         self.sent.clear()
         event = self.make_event()
@@ -295,9 +313,29 @@ class PipelineHarness:
             for handler in self.event_handler_reg.get_handlers(self.EventType.ON_LLM_RESPONSE):
                 await handler.exec_handler(event, resp)
             text = resp.text_response
-        results = await self.mp.send_xml_messages(event, text.strip(), self.build_tag_set())
-        return self.sent, (results or []), text
+        try:  # 3.x 真实解析器（与框架 ExecuteAgentStage 相同路径）
+            from core.workflow.src.im.message_delivery import MessageDeliveryService
+            from core.tag import RootTagAction
 
+            actions = await MessageDeliveryService.parse_xml(text.strip(), self.build_tag_set())
+            for handler in self.event_handler_reg.get_handlers(self.EventType.AFTER_XML_PARSE):
+                await handler.exec_handler(event, actions)
+            results = []
+            for action in actions:
+                if isinstance(action, MessageChain):
+                    if action.is_empty():
+                        continue
+                    self.sent.append(action)
+                    results.append(None)
+                elif isinstance(action, RootTagAction):
+                    try:
+                        await action.tag.handle(action.value, **action.attrs)
+                    except Exception:
+                        logger.exception("mimo tts harness: root tag failed")
+            return self.sent, results, text
+        except ImportError:  # 2.x fallback
+            results = await self.mp.send_xml_messages(event, text.strip(), self.build_tag_set())
+            return self.sent, (results or []), text
 
 def chain_repr(chain) -> str:
     """可读的消息链摘要（Record 不打印完整 base64）。"""
