@@ -21,7 +21,10 @@ async def main():
     pipe = H.PipelineHarness(plugin)
 
     # 0) 注册情况
-    from core.plugin.plugin_registry import _plugin_components
+    try:
+        from core.plugin.registry import _plugin_components
+    except ImportError:
+        from core.plugin.plugin_registry import _plugin_components
 
     comp = _plugin_components.get(H.PLUGIN_ID)
     H.check("注册了 mimo_tts 标签",

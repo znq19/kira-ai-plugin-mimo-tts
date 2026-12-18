@@ -89,6 +89,8 @@ async def main():
     p3 = mod.MiMoTTSPlugin(None, {"api_key": "k", "default_voice": "v",
                                   "save_audio": True, "save_audio_max_files": 5})
     await p3.initialize()
+    # 等初始化后的首轮后台清理跑完，避免与「写后轻检」并发导致计数抖动
+    await asyncio.sleep(0.1)
     seed_old_files(audio_dir, 6)
     r3 = await p3.mimo_tts_tag("小配额测试", voice="")
     H.check("B3 写后轻检把小配额压回上限（7 -> 5）且新文件保留",
