@@ -329,7 +329,16 @@ class MiMoTTSPlugin(BasePlugin):
                     new_actions.append(action)
                     continue
                 changed = True
-                new_actions.extend(self._split_voice_chain(action))
+                parts = self._split_voice_chain(action)
+                if parts:
+                    # 3.5.3+ output_parser 只对原始 MessageChain 对象回写平台 message_id；
+                    # 第一段复用原链对象（复制 message_list），避免首条语音在历史里丢 message_id。
+                    try:
+                        action.message_list[:] = list(parts[0].message_list)
+                        parts[0] = action
+                    except Exception:
+                        pass
+                new_actions.extend(parts)
             if changed:
                 actions[:] = new_actions
                 logger.info("MiMo TTS: 已自动修复语音消息格式（语音单条发送，不带@/回复）")

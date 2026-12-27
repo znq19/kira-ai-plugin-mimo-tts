@@ -130,6 +130,11 @@ KIRA_FRAMEWORK_DIR=/path/to/KiraAI python3 tests/run_all.py
 <details>
 <summary>更新日志</summary>
 
+### v1.5.1
+
+- **修复语音拆分后首条语音在历史里丢 message_id**：KiraAI 3.5.3+ `output_parser.attach_message_id` 只对原始 `MessageChain` 对象回写平台 message_id；`fix_voice_format` 拆分时第一段复用原链对象（复制 `message_list`），其余段保持新建，引用回复/对账不再失效。
+- 版本 1.5.0 → 1.5.1
+
 ### v1.5.0
 - 修复：**语音合成后无法发送**——插件自建的 `data/temp/mimo_tts` 目录会被框架临时清理器静默删除，导致写入失败、语音降级为文字；现改为 base64 直接交给框架（与官方 TTS 实现一致），不再依赖临时目录
 - 新增：**语音文件留存（可选）**——开启后音频保存到 `data/files/mimo_tts`（不受框架清理器管辖，日志打印完整路径），由插件按「数量上限 + 保留时长」定量+定时清理（默认每 180 分钟检查一次）
